@@ -1,173 +1,177 @@
 #!/usr/bin/env bash
 #
-# rmm_session_forensics.sh
-# Deep forensics for the "fake service desk talks the user into installing a
-# remote-access tool" vishing scenario on Linux/macOS (AnyDesk / TeamViewer /
-# NoMachine / RustDesk / ScreenConnect).
+# personal_browser_triage.sh
+# Personal-laptop triage for ClickFix / fake-service-desk fallout on Linux/macOS:
+# browser artifacts (infostealer target), push-notification scam subscriptions,
+# sideloaded extensions, and hosts/DNS/proxy hijacks.
 #
-# The proof that the attack happened is in each tool's INCOMING-connection log:
-# the remote tool ID and session timestamps. This parses those logs, flags
-# unattended-access config (the attacker's way back in), and points at the
-# post-session checks. Read-only. Preserve evidence before remediating.
-# Run with sudo. Defensive IR use only.
+# Copies locked credential/cookie DBs to an evidence folder, parses Chromium
+# Preferences JSON for push grants + sideloaded extensions, scans history for
+# scam-lure keywords (uses sqlite3 if present), checks hosts/DNS/proxy.
+# Read-only against evidence. Defensive personal-IR use.
 #
-# Usage: ./rmm_session_forensics.sh [recent_days] [report_path]
-
+# Usage: ./personal_browser_triage.sh [recent_days] [report_path]
+ 
 set -uo pipefail
 RECENT_DAYS="${1:-14}"
-REPORT="${2:-$HOME/rmm_session_forensics.txt}"
+REPORT="${2:-$HOME/personal_browser_triage.txt}"
+EVID="$HOME/triage_evidence"
 OS="$(uname -s)"
-
-w() { echo "$@"; echo "$@" >> "$REPORT"; }
+mkdir -p "$EVID"
 : > "$REPORT"
-
+w() { echo "$@"; echo "$@" >> "$REPORT"; }
+ 
+HAVE_JQ=0;     command -v jq      >/dev/null 2>&1 && HAVE_JQ=1
+HAVE_SQLITE=0; command -v sqlite3 >/dev/null 2>&1 && HAVE_SQLITE=1
+ 
+LURE='captcha|verify.?you.?are.?human|cloudflare|ray.?id|not.?a.?robot|your.?computer.?is.?infected|microsoft.?support|call.?(now|this.?number|toll.?free)|virus.?detected|gift.?card|gofile|anonfiles|transfer\.sh|mega\.nz'
+ 
 w "================================================================"
-w " RMM / REMOTE-ACCESS SESSION FORENSICS"
+w " PERSONAL-LAPTOP BROWSER & NETWORK-HIJACK TRIAGE"
 w " Host: $(hostname)  OS: $OS  Generated: $(date)  Window: ${RECENT_DAYS}d"
+w " Evidence copies -> $EVID"
 w "================================================================"
 w ""
-
-# --- ANYDESK -----------------------------------------------------------------
-w "--- AnyDesk -----------------------------------------------------"
-ad_found=0
-for t in /root/.anydesk/connection_trace.txt \
-         /home/*/.anydesk/connection_trace.txt \
-         /Users/*/.anydesk/connection_trace.txt \
-         "/Library/Application Support/AnyDesk/connection_trace.txt" \
-         /etc/anydesk/connection_trace.txt; do
-    [ -f "$t" ] || continue
-    ad_found=1
-    w "  Connection log: $t"
-    while IFS= read -r line; do
-        [ -z "${line// }" ] && continue
-        if echo "$line" | grep -qi incoming; then w "    [INCOMING] $line"
-        else w "    [other]    $line"; fi
-    done < "$t"
-done
-# unattended access password/token set?
-for c in /root/.anydesk/system.conf /home/*/.anydesk/system.conf \
-         /Users/*/.anydesk/system.conf /etc/anydesk/system.conf; do
-    [ -f "$c" ] || continue
-    if grep -Eqi 'pwd_hash|pwd_salt|token_salt|ad\.security' "$c"; then
-        w "  [!!] UNATTENDED-ACCESS likely configured in $c (attacker may reconnect)"
-    fi
-done
-[ "$ad_found" -eq 0 ] && w "  not present"
+[ "$HAVE_JQ" -eq 0 ]     && w "  (note: 'jq' not found — extension/push JSON parsing limited)"
+[ "$HAVE_SQLITE" -eq 0 ] && w "  (note: 'sqlite3' not found — history keyword scan skipped)"
 w ""
-
-# --- TEAMVIEWER --------------------------------------------------------------
-w "--- TeamViewer --------------------------------------------------"
-tv_found=0
-for f in "/var/log/teamviewer*/Connections_incoming.txt" \
-         /opt/teamviewer/logfiles/Connections_incoming.txt \
-         "/Library/Logs/TeamViewer/Connections_incoming.txt" \
-         /Users/*/Library/Logs/TeamViewer/Connections_incoming.txt \
-         /home/*/.config/teamviewer/Connections_incoming.txt; do
-    for r in $f; do
-        [ -f "$r" ] || continue
-        tv_found=1
-        w "  Incoming connections log: $r"
-        while IFS= read -r line; do
-            [ -z "${line// }" ] && continue
-            w "    [INCOMING] $line"
-        done < "$r"
-    done
-done
-[ "$tv_found" -eq 0 ] && w "  not present"
-w ""
-
-# --- RUSTDESK ----------------------------------------------------------------
-w "--- RustDesk ----------------------------------------------------"
-rd_found=0
-for d in /root/.config/rustdesk /home/*/.config/rustdesk \
-         /Users/*/Library/Preferences/com.carriez.RustDesk \
-         /var/log/rustdesk; do
-    [ -d "$d" ] || continue
-    rd_found=1
-    w "  RustDesk config/log dir: $d"
-    # connections logged in *.log; surface incoming session lines
-    find "$d" -type f \( -name '*.log' -o -name '*.toml' \) 2>/dev/null | while read -r f; do
-        grep -Ei 'incoming|conn|peer|session' "$f" 2>/dev/null | head -n 20 | while IFS= read -r l; do
-            w "    $f: $l"
-        done
-    done
-    # permanent password set = unattended access
-    find "$d" -name '*.toml' 2>/dev/null | while read -r tf; do
-        grep -qi 'password' "$tf" && w "  [!!] RustDesk permanent password set in $tf (re-entry path)"
-    done
-done
-[ "$rd_found" -eq 0 ] && w "  not present"
-w ""
-
-# --- NOMACHINE ---------------------------------------------------------------
-w "--- NoMachine ---------------------------------------------------"
-nm_found=0
-for d in /usr/NX/var/log /Library/Application\ Support/NoMachine; do
-    [ -d "$d" ] || continue
-    nm_found=1
-    w "  NoMachine present: $d (review session logs under it)"
-done
-[ "$nm_found" -eq 0 ] && w "  not present"
-w ""
-
-# --- SCREENCONNECT -----------------------------------------------------------
-w "--- ScreenConnect / ConnectWise Control -------------------------"
-sc_found=0
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl list-units --all 2>/dev/null | grep -i screenconnect | while read -r l; do
-        w "  [!!] unit: $l"
-    done
+ 
+# Chromium profile roots per OS
+if [ "$OS" = "Darwin" ]; then
+    CHROME_ROOTS=( "$HOME/Library/Application Support/Google/Chrome"
+                   "$HOME/Library/Application Support/Microsoft Edge"
+                   "$HOME/Library/Application Support/BraveSoftware/Brave-Browser" )
+    FF_ROOT="$HOME/Library/Application Support/Firefox/Profiles"
+else
+    CHROME_ROOTS=( "$HOME/.config/google-chrome" "$HOME/.config/chromium"
+                   "$HOME/.config/microsoft-edge"
+                   "$HOME/.config/BraveSoftware/Brave-Browser" )
+    FF_ROOT="$HOME/.mozilla/firefox"
 fi
-find /opt /usr/local -maxdepth 2 -iname '*screenconnect*' 2>/dev/null | while read -r p; do
-    sc_found=1; w "  path: $p (instance token maps to operator — record it)"
-done
-[ "$sc_found" -eq 0 ] && w "  (no path matches; check unit list above)"
-w ""
-
-# --- POST-SESSION ACTIVITY ---------------------------------------------------
-w "--- Post-session activity (correlate with connection times) -----"
-# accounts created / modified in window
-w "  Recently modified account & sudo files:"
-for f in /etc/passwd /etc/shadow /etc/sudoers /etc/sudoers.d/*; do
-    [ -f "$f" ] || continue
-    if [ -n "$(find "$f" -mtime "-${RECENT_DAYS}" 2>/dev/null)" ]; then
-        w "    [!!] $f modified $(date -r "$f" 2>/dev/null)"
-    fi
-done
-# new SSH keys
-for ak in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys /Users/*/.ssh/authorized_keys; do
-    [ -f "$ak" ] || continue
-    if [ -n "$(find "$ak" -mtime "-${RECENT_DAYS}" 2>/dev/null)" ]; then
-        w "    [!!] SSH authorized_keys changed in window: $ak"
-    fi
-done
-# auth log: new user / sudo grants (Linux)
-if [ "$OS" = "Linux" ]; then
-    for al in /var/log/auth.log /var/log/secure; do
-        [ -f "$al" ] || continue
-        grep -Ei 'useradd|adduser|new user|usermod|to group .(sudo|wheel|admin)|COMMAND=' "$al" 2>/dev/null | tail -n 30 | while IFS= read -r l; do
-            w "    $al: $l"
+ 
+scan_chromium_profile() {
+    local prof="$1" tag="$2"
+    w "  Profile: $(basename "$prof")"
+    # credential / cookie / autofill / history DBs
+    for db in "Login Data" "Cookies" "Web Data" "History"; do
+        local p="$prof/$db"
+        [ -f "$p" ] || continue
+        local mt; mt=$(date -r "$p" 2>/dev/null)
+        local flag=""
+        if [ -n "$(find "$p" -mtime "-${RECENT_DAYS}" 2>/dev/null)" ] && [ "$db" != "History" ]; then
+            flag="  [!! recently modified — possible infostealer access]"
+        fi
+        w "    $db  (modified $mt)$flag"
+        cp -f "$p" "$EVID/${tag}_$(basename "$prof")_${db// /}.sqlite" 2>/dev/null
+    done
+    # push notifications + sideloaded extensions from Preferences
+    local pref="$prof/Preferences"
+    if [ -f "$pref" ] && [ "$HAVE_JQ" -eq 1 ]; then
+        jq -r '.profile.content_settings.exceptions.notifications // {} | to_entries[] | select(.value.setting==1) | .key' "$pref" 2>/dev/null \
+          | sed 's/,.*//' | while read -r site; do
+            [ -z "$site" ] && continue
+            if echo "$site" | grep -Eqi "$LURE"; then w "    [!!] push-notifications ALLOWED: $site"
+            else w "    [ok?] push-notifications allowed: $site"; fi
         done
+        jq -r '.extensions.settings // {} | to_entries[] | select(.value.from_webstore==false) | "\(.value.manifest.name) :: \(.key)"' "$pref" 2>/dev/null \
+          | while read -r ext; do
+            [ "$ext" = " :: " ] && continue
+            w "    [!!] SIDELOADED extension: $ext"
+        done
+    fi
+    # history keyword scan
+    if [ "$HAVE_SQLITE" -eq 1 ] && [ -f "$EVID/${tag}_$(basename "$prof")_History.sqlite" ]; then
+        sqlite3 "$EVID/${tag}_$(basename "$prof")_History.sqlite" \
+            "SELECT url FROM urls;" 2>/dev/null | grep -Ei "$LURE" | head -n 25 | while read -r u; do
+            w "    [!!] lure-keyword in history: $u"
+        done
+    fi
+}
+ 
+for root in "${CHROME_ROOTS[@]}"; do
+    [ -d "$root" ] || continue
+    w "--- $(basename "$root") ----------------------------------------"
+    for prof in "$root"/Default "$root"/Profile\ * ; do
+        [ -d "$prof" ] || continue
+        scan_chromium_profile "$prof" "$(basename "$root" | tr ' ' '_')"
+    done
+    w ""
+done
+ 
+# Firefox
+if [ -d "$FF_ROOT" ]; then
+    w "--- Firefox ----------------------------------------------------"
+    for prof in "$FF_ROOT"/*.default* "$FF_ROOT"/*default-release*; do
+        [ -d "$prof" ] || continue
+        w "  Profile: $(basename "$prof")"
+        for db in logins.json cookies.sqlite places.sqlite permissions.sqlite; do
+            p="$prof/$db"; [ -f "$p" ] || continue
+            mt=$(date -r "$p" 2>/dev/null)
+            flag=""
+            { [ "$db" = "logins.json" ] || [ "$db" = "cookies.sqlite" ]; } && \
+              [ -n "$(find "$p" -mtime "-${RECENT_DAYS}" 2>/dev/null)" ] && flag="  [!! recently modified]"
+            w "    $db  (modified $mt)$flag"
+            cp -f "$p" "$EVID/Firefox_$(basename "$prof")_$db" 2>/dev/null
+        done
+        # desktop-notification permissions
+        if [ "$HAVE_SQLITE" -eq 1 ] && [ -f "$prof/permissions.sqlite" ]; then
+            sqlite3 "$prof/permissions.sqlite" \
+              "SELECT origin FROM moz_perms WHERE type='desktop-notification' AND permission=1;" 2>/dev/null \
+              | while read -r o; do w "    push-notifications allowed: $o"; done
+        fi
+    done
+    w ""
+fi
+ 
+# Safari (macOS)
+if [ "$OS" = "Darwin" ] && [ -d "$HOME/Library/Safari" ]; then
+    w "--- Safari -----------------------------------------------------"
+    for f in History.db; do
+        p="$HOME/Library/Safari/$f"; [ -f "$p" ] || continue
+        w "    $f  (modified $(date -r "$p" 2>/dev/null))"
+        cp -f "$p" "$EVID/Safari_$f" 2>/dev/null
+    done
+    w ""
+fi
+ 
+# --- hosts / DNS / proxy -----------------------------------------------------
+w "--- Network hijacks (hosts / DNS / proxy) ----------------------"
+while IFS= read -r line; do
+    [ -z "${line// }" ] && continue
+    case "$line" in \#*) continue ;; esac
+    if ! echo "$line" | grep -Eq '^\s*(127\.0\.0\.1|::1|0\.0\.0\.0)\s'; then
+        w "  [!!] hosts entry (non-loopback redirect): $line"
+    else
+        w "  [info] hosts entry: $line"
+    fi
+done < /etc/hosts
+[ -f /etc/resolv.conf ] && grep -E '^nameserver' /etc/resolv.conf | while read -r ns; do w "  DNS: $ns"; done
+# proxy env / macOS scutil
+[ -n "${http_proxy:-}${https_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}" ] && w "  [!!] proxy env var set: ${http_proxy:-}${https_proxy:-}"
+if [ "$OS" = "Darwin" ]; then
+    scutil --proxy 2>/dev/null | grep -Ei 'ProxyEnable|ProxyAutoConfig|Server' | while read -r l; do
+        echo "$l" | grep -q ' 1$' && w "  [!!] macOS proxy setting active: $l"
     done
 fi
 w ""
-
+ 
 w "----------------------------------------------------------------"
-w " REMEDIATION (review evidence first)"
+w " REMEDIATION (personal laptop)"
 w "----------------------------------------------------------------"
 cat >> "$REPORT" <<'EOF'
- 1. Record remote tool ID(s) + session timestamps from the INCOMING logs above —
-    that is your reportable attacker identifier and your timeline pivot.
- 2. Kill any live session, then uninstall via the tool's own uninstaller; for
-    ScreenConnect also disable/remove the systemd unit.
- 3. If UNATTENDED ACCESS was flagged, clear the access/permanent password
-    explicitly — uninstalling does not always remove a saved re-entry path.
- 4. Reverse post-session changes: remove rogue accounts, revoke added sudo
-    grants and SSH keys, reset passwords for accounts touched in the auth log.
- 5. Rotate the user's credentials + anything typed during the session; revoke
-    sessions/tokens centrally; check the IdP for added MFA methods.
- 6. Re-run to confirm tool, unattended config, and rogue account are gone.
+ 1. ACCOUNTS FIRST, from a DIFFERENT clean device: the attacker may still hold a
+    live browser session even after the laptop is clean. Change passwords for
+    email, bank, and any account saved in the browser; sign out ALL sessions;
+    review each account's recent-security-activity, forwarding rules, connected
+    apps, and MFA methods for anything unfamiliar.
+ 2. Remove sideloaded extensions; revoke scam push-notification grants.
+ 3. Clear malicious hosts entries; reset DNS to automatic / trusted resolver;
+    disable any unexpected proxy/PAC.
+ 4. Treat browser-stored passwords AND active cookies/tokens as compromised —
+    full sign-out covers the token theft a password change alone does not.
+ 5. Copied DBs in the evidence folder are for offline review only.
 EOF
-cat "$REPORT" | tail -n 14
+tail -n 13 "$REPORT"
 echo ""
-echo "[+] Report written to: $REPORT"
+echo "[+] Report: $REPORT   Evidence: $EVID"
+ 
