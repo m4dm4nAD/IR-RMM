@@ -29,8 +29,6 @@ else
     C_RST=''; C_HDR=''; C_ALERT=''; C_OK=''; C_INFO=''
 fi
 
-ALERTS=0
-
 # w(): plain line to both screen and report.
 w() { printf '%s\n' "$*"; printf '%s\n' "$*" >> "$REPORT"; }
 
@@ -38,10 +36,15 @@ w() { printf '%s\n' "$*"; printf '%s\n' "$*" >> "$REPORT"; }
 emit() { printf '%s%s%s\n' "$1" "$2" "$C_RST"; printf '%s\n' "$2" >> "$REPORT"; }
 
 # Section header with surrounding spacing and a fixed-width rule.
-sec() { w ""; emit "$C_HDR" "── $1 $(printf '%*s' "$(( 60 - ${#1} ))" '' | tr ' ' '─')"; }
+# Repeat the em-dash with printf (tr would corrupt the multibyte char).
+sec() {
+    local n=$(( 60 - ${#1} )); [ "$n" -lt 1 ] && n=1
+    local rule; rule=$(printf '─%.0s' $(seq 1 "$n"))
+    w ""; emit "$C_HDR" "── $1 $rule"
+}
 
 # Aligned, fixed-width severity tags so findings line up in a column.
-alert() { ALERTS=$((ALERTS + 1)); emit "$C_ALERT" "  [ALERT] $*"; }
+alert() { emit "$C_ALERT" "  [ALERT] $*"; }
 ok()    { emit "$C_OK"   "  [ OK  ] $*"; }
 info()  { emit "$C_INFO" "  [INFO] $*"; }
 item()  { w "         $*"; }   # plain detail line, indented under a heading
@@ -202,12 +205,13 @@ tail -n 13 "$REPORT"
 
 # --- summary -----------------------------------------------------------------
 sec "Summary"
+# Count from the report file: alert() runs inside `... | while read` pipelines
+# (subshells), so a shell counter would miss those increments.
+ALERTS=$(grep -c '\[ALERT\]' "$REPORT")
 if [ "$ALERTS" -eq 0 ]; then
     ok "No alerts raised. Review INFO lines above and confirm the evidence copies."
 else
-    alert "$ALERTS alert(s) raised above — review each [ALERT] line."
-    # alert() incremented the count for the line above; correct for it.
-    ALERTS=$((ALERTS - 1))
+    emit "$C_ALERT" "  [ALERT] $ALERTS alert(s) raised above — review each [ALERT] line."
 fi
 w ""
 w "  Report:   $REPORT"
