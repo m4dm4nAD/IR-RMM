@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+#
+# rmm_session_forensics.sh
+# Deep forensics for the "fake service desk talks the user into installing a
+# remote-access tool" vishing scenario on Linux/macOS (AnyDesk / TeamViewer /
+# NoMachine / RustDesk / ScreenConnect).
+#
+# The proof that the attack happened is in each tool's INCOMING-connection log:
+# the remote tool ID and session timestamps. This parses those logs, flags
+# unattended-access config (the attacker's way back in), and points at the
+# post-session checks. Read-only. Preserve evidence before remediating.
+# Run with sudo. Defensive IR use only.
+#
+# Usage: ./rmm_session_forensics.sh [recent_days] [report_path]
+
+set -uo pipefail
+RECENT_DAYS="${1:-14}"
+REPORT="${2:-$HOME/rmm_session_forensics.txt}"
+OS="$(uname -s)"
+
+w() { echo "$@"; echo "$@" >> "$REPORT"; }
+: > "$REPORT"
+
+w "================================================================"
+w " RMM / REMOTE-ACCESS SESSION FORENSICS"
+w " Host: $(hostname)  OS: $OS  Generated: $(date)  Window: ${RECENT_DAYS}d"
+w "================================================================"
+w ""
+
+# --- ANYDESK -----------------------------------------------------------------
+w "--- AnyDesk -----------------------------------------------------"
+ad_found=0
+for t in /root/.anydesk/connection_trace.txt \
+         /home/*/.anydesk/connection_trace.txt \
+         /Users/*/.anydesk/connection_trace.txt \
+         "/Library/Application Support/AnyDesk/connection_trace.txt" \
+         /etc/anydesk/connection_trace.txt; do
+    [ -f "$t" ] || continue
+    ad_found=1
+    w "  Connection log: $t"
+    while IFS= read -r line; do
+        [ -z "${line// }" ] && continue
+        if echo "$line" | grep -qi incoming; then w "    [INCOMING] $line"
+        else w "    [other]    $line"; fi
+    done < "$t"
+done
+# unattended access password/token set?
+for c in /root/.anydesk/system.conf /home/*/.anydesk/system.conf \
+         /Users/*/.anydesk/system.conf /etc/anydesk/system.conf; do
+    [ -f "$c" ] || continue
+    if grep -Eqi 'pwd_hash|pwd_salt|token_salt|ad\.security' "$c"; then
+        w "  [!!] UNATTENDED-ACCESS likely configured in $c (attacker may reconnect)"
+    fi
+done
+[ "$ad_found" -eq 0 ] && w "  not present"
+w ""
+
+# --- TEAMVIEWER --------------------------------------------------------------
+w "--- TeamViewer --------------------------------------------------"
+tv_found=0
+for f in "/var/log/teamviewer*/Connections_incoming.txt" \
+         /opt/teamviewer/logfiles/Connections_incoming.txt \
+         "/Library/Logs/TeamViewer/Connections_incoming.txt" \
+         /Users/*/Library/Logs/TeamViewer/Connections_incoming.txt \
+         /home/*/.config/teamviewer/Connections_incoming.txt; do
+    for r in $f; do
+        [ -f "$r" ] || continue
+        tv_found=1
+        w "  Incoming connections log: $r"
+        while IFS= read -r line; do
+            [ -z "${line// }" ] && continue
+            w "    [INCOMING] $line"
+        done < "$r"
+    done
+done
+[ "$tv_found" -eq 0 ] && w "  not present"
+w ""
+
+# --- RUSTDESK ----------------------------------------------------------------
+w "--- RustDesk ----------------------------------------------------"
+rd_found=0
+for d in /root/.config/rustdesk /home/*/.config/rustdesk \
+         /Users/*/Library/Preferences/com.carriez.RustDesk \
+         /var/log/rustdesk; do
+    [ -d "$d" ] || continue
+    rd_found=1
+    w "  RustDesk config/log dir: $d"
+    # connections logged in *.log; surface incoming session lines
+    find "$d" -type f \( -name '*.log' -o -name '*.toml' \) 2>/dev/null | while read -r f; do
+        grep -Ei 'incoming|conn|peer|session' "$f" 2>/dev/null | head -n 20 | while IFS= read -r l; do
+            w "    $f: $l"
+        done
+    done
+    # permanent password set = unattended access
+    find "$d" -name '*.toml' 2>/dev/null | while read -r tf; do
+        grep -qi 'password' "$tf" && w "  [!!] RustDesk permanent password set in $tf (re-entry path)"
+    done
+done
+[ "$rd_found" -eq 0 ] && w "  not present"
+w ""
+
+# --- NOMACHINE ---------------------------------------------------------------
+w "--- NoMachine ---------------------------------------------------"
+nm_found=0
+for d in /usr/NX/var/log /Library/Application\ Support/NoMachine; do
+    [ -d "$d" ] || continue
+    nm_found=1
+    w "  NoMachine present: $d (review session logs under it)"
+done
+[ "$nm_found" -eq 0 ] && w "  not present"
+w ""
+
+# --- SCREENCONNECT -----------------------------------------------------------
+w "--- ScreenConnect / ConnectWise Control -------------------------"
+sc_found=0
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl list-units --all 2>/dev/null | grep -i screenconnect | while read -r l; do
+        w "  [!!] unit: $l"
+    done
+fi
+find /opt /usr/local -maxdepth 2 -iname '*screenconnect*' 2>/dev/null | while read -r p; do
+    sc_found=1; w "  path: $p (instance token maps to operator — record it)"
+done
+[ "$sc_found" -eq 0 ] && w "  (no path matches; check unit list above)"
+w ""
+
+# --- POST-SESSION ACTIVITY ---------------------------------------------------
+w "--- Post-session activity (correlate with connection times) -----"
+# accounts created / modified in window
+w "  Recently modified account & sudo files:"
+for f in /etc/passwd /etc/shadow /etc/sudoers /etc/sudoers.d/*; do
+    [ -f "$f" ] || continue
+    if [ -n "$(find "$f" -mtime "-${RECENT_DAYS}" 2>/dev/null)" ]; then
+        w "    [!!] $f modified $(date -r "$f" 2>/dev/null)"
+    fi
+done
+# new SSH keys
+for ak in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys /Users/*/.ssh/authorized_keys; do
+    [ -f "$ak" ] || continue
+    if [ -n "$(find "$ak" -mtime "-${RECENT_DAYS}" 2>/dev/null)" ]; then
+        w "    [!!] SSH authorized_keys changed in window: $ak"
+    fi
+done
+# auth log: new user / sudo grants (Linux)
+if [ "$OS" = "Linux" ]; then
+    for al in /var/log/auth.log /var/log/secure; do
+        [ -f "$al" ] || continue
+        grep -Ei 'useradd|adduser|new user|usermod|to group .(sudo|wheel|admin)|COMMAND=' "$al" 2>/dev/null | tail -n 30 | while IFS= read -r l; do
+            w "    $al: $l"
+        done
+    done
+fi
+w ""
+
+w "----------------------------------------------------------------"
+w " REMEDIATION (review evidence first)"
+w "----------------------------------------------------------------"
+cat >> "$REPORT" <<'EOF'
+ 1. Record remote tool ID(s) + session timestamps from the INCOMING logs above —
+    that is your reportable attacker identifier and your timeline pivot.
+ 2. Kill any live session, then uninstall via the tool's own uninstaller; for
+    ScreenConnect also disable/remove the systemd unit.
+ 3. If UNATTENDED ACCESS was flagged, clear the access/permanent password
+    explicitly — uninstalling does not always remove a saved re-entry path.
+ 4. Reverse post-session changes: remove rogue accounts, revoke added sudo
+    grants and SSH keys, reset passwords for accounts touched in the auth log.
+ 5. Rotate the user's credentials + anything typed during the session; revoke
+    sessions/tokens centrally; check the IdP for added MFA methods.
+ 6. Re-run to confirm tool, unattended config, and rogue account are gone.
+EOF
+cat "$REPORT" | tail -n 14
+echo ""
+echo "[+] Report written to: $REPORT"
