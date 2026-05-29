@@ -101,7 +101,7 @@ $lureWords = 'captcha|verify.?you.?are.?human|cloudflare|ray.?id|not.?a.?robot|'
              'trycloudflare\.com|ngrok|discord(app)?\.com/.+/attachments|pastebin|' +
              'raw\.githubusercontent|catbox\.moe|file\.io|bit\.ly|tinyurl'
 
-# Suspicious command-line tokens — used to grade RunMRU, PowerShell history,
+# Suspicious command-line tokens - used to grade RunMRU, PowerShell history,
 # script-block logs, Run keys, scheduled tasks, services and shortcuts.
 $execIOC = 'powershell|pwsh|mshta|wscript|cscript|rundll32|regsvr32|' +
            'curl|wget|certutil|bitsadmin|msiexec|-enc\b|-encodedcommand|frombase64string|' +
@@ -155,7 +155,7 @@ foreach ($b in $chromium) {
                 $ts = $lw.ToString('yyyy-MM-dd HH:mm')
                 $recent = $lw -gt $cutoff -and $db -in @('Login Data','Cookies','Web Data')
                 if ($recent) {
-                    Finding alert ("{0} modified {1}  (recent — possible infostealer access)" -f $db.PadRight(11), $ts) 6
+                    Finding alert ("{0} modified {1}  (recent - possible infostealer access)" -f $db.PadRight(11), $ts) 6
                 } else {
                     Finding info ("{0} modified {1}" -f $db.PadRight(11), $ts) 6
                 }
@@ -206,7 +206,7 @@ foreach ($b in $chromium) {
                     Where-Object { $_ -imatch $lureWords } | Select-Object -First 25 | ForEach-Object {
                         Finding alert "lure-keyword in recent history: $_" 6
                     }
-                # recent downloads — the dropped-payload source URL is high value
+                # recent downloads - the dropped-payload source URL is high value
                 & $sqlite $hcopy "SELECT target_path||' <- '||tab_url FROM downloads WHERE start_time/1000000-11644473600 > $epoch;" 2>$null |
                     Where-Object { $_ -match '\S' } | Select-Object -First 25 | ForEach-Object {
                         if ($_ -imatch $payloadExt -or $_ -imatch $lureWords) {
@@ -262,12 +262,12 @@ if ($ie.ProxyEnable -eq 1 -and $ie.ProxyServer) { Finding alert "system proxy EN
 if ($ie.AutoConfigURL) { Finding alert "proxy auto-config (PAC) URL set: $($ie.AutoConfigURL)" }
 
 # ===========================================================================
-#  TIER 1 — ClickFix execution trail + remote-access (the smoking guns)
+#  TIER 1 - ClickFix execution trail + remote-access (the smoking guns)
 # ===========================================================================
 
 # --- Run dialog (Win+R) + PowerShell history -------------------------------
 Section 'ClickFix execution trail (Run dialog / PowerShell history)'
-# RunMRU records exactly what the victim typed into Win+R — ClickFix's core step.
+# RunMRU records exactly what the victim typed into Win+R - ClickFix's core step.
 $runMru = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU"
 if (Test-Path $runMru) {
     $rk = Get-ItemProperty $runMru
@@ -317,7 +317,7 @@ foreach ($app in @(Get-ItemProperty $uninst -ErrorAction SilentlyContinue |
         Where-Object { $_.DisplayName -imatch $rmmPattern })) {
     Finding alert ("installed: {0} {1} (publisher: {2})" -f $app.DisplayName, $app.DisplayVersion, $app.Publisher); $rmmFound = $true
 }
-# connection logs name the attacker's side — preserve them
+# connection logs name the attacker's side - preserve them
 $rmmLogs = @(
     "$env:PROGRAMDATA\AnyDesk\connection_trace.txt", "$env:APPDATA\AnyDesk\connection_trace.txt",
     "$env:PROGRAMDATA\TeamViewer\Connections_incoming.txt", "$env:APPDATA\TeamViewer\Connections_incoming.txt"
@@ -343,11 +343,11 @@ if ($sb) {
         }
     } else { Finding info "script-block logging on; no suspicious blocks in window" }
 } else {
-    Finding info "no script-block (4104) events — logging likely disabled"
+    Finding info "no script-block (4104) events - logging likely disabled"
 }
 
 # ===========================================================================
-#  TIER 2 — persistence, dropped payloads, Defender tampering
+#  TIER 2 - persistence, dropped payloads, Defender tampering
 # ===========================================================================
 
 # --- persistence (Run keys / startup / tasks / services) -------------------
@@ -370,7 +370,7 @@ foreach ($rk in $runKeys) {
         else                       { Finding info  ("Run key [{0}] {1} = {2}" -f $leaf, $pr.Name, $val) }
     }
 }
-# startup folders — flag recently-written items
+# startup folders - flag recently-written items
 foreach ($sf in @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup",
                   "$env:PROGRAMDATA\Microsoft\Windows\Start Menu\Programs\Startup")) {
     if (-not (Test-Path $sf)) { continue }
@@ -438,7 +438,7 @@ foreach ($t in @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Obj
 }
 
 # ===========================================================================
-#  TIER 3 — config hijacks, rogue certs, local accounts / RDP / firewall
+#  TIER 3 - config hijacks, rogue certs, local accounts / RDP / firewall
 # ===========================================================================
 
 # --- browser policy & shortcut hijacks -------------------------------------
@@ -464,7 +464,7 @@ foreach ($hp in @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKCU:\SOFTWARE\Polici
         if ($v.$name) { Finding alert ("browser policy {0} = {1}" -f $name, $v.$name) }
     }
 }
-# shortcut (.lnk) argument tampering — invisible from inside the browser
+# shortcut (.lnk) argument tampering - invisible from inside the browser
 $wsh = New-Object -ComObject WScript.Shell
 foreach ($ld in @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs",
                   "$env:PROGRAMDATA\Microsoft\Windows\Start Menu\Programs",
@@ -521,7 +521,7 @@ foreach ($conn in @(Get-NetTCPConnection -State Established -ErrorAction Silentl
 Emit ''
 Emit ('=' * 64) 'head'
 if ($script:alertCount -gt 0) {
-    Emit (" SUMMARY: {0} alert(s) flagged [ALERT] — review the items above." -f $script:alertCount) 'alert'
+    Emit (" SUMMARY: {0} alert(s) flagged [ALERT] - review the items above." -f $script:alertCount) 'alert'
 } else {
     Emit ' SUMMARY: no alerts flagged. Still review the [INFO] items above.' 'ok'
 }
@@ -536,7 +536,7 @@ Emit @"
     forwarding rules / filters, connected apps, and MFA methods for anything new.
  2. CUT REMOTE ACCESS: uninstall any flagged remote-access/RMM tool (AnyDesk,
     TeamViewer, ScreenConnect, Quick Assist, NetSupport, ...). The connection
-    logs were copied to evidence — note the remote IDs before removal. Until the
+    logs were copied to evidence - note the remote IDs before removal. Until the
     box is confirmed clean, keep it OFF the network.
  3. KILL PERSISTENCE: remove suspicious Run/RunOnce keys, startup items,
     scheduled tasks, and services flagged above so nothing re-runs at logon.
@@ -549,7 +549,7 @@ Emit @"
     disable any unexpected proxy or PAC URL; remove any rogue root certificate.
  7. Delete the recently-dropped payloads listed above (keep evidence copies);
     review the Mark-of-the-Web source URLs to learn the delivery site.
- 8. Assume browser-stored passwords AND active cookies/tokens are compromised —
+ 8. Assume browser-stored passwords AND active cookies/tokens are compromised -
     rotation + full sign-out covers the token theft that a password change alone
     does not.
  9. The copied DBs/logs in the evidence folder are for offline review; do not
