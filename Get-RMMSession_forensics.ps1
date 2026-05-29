@@ -118,6 +118,24 @@ $rmmPattern = ($rmmNames -join '|')
 
 # Executable / archive payload extensions for download + dropped-file checks.
 $payloadExt = '\.(exe|msi|bat|cmd|ps1|psm1|vbs|js|jse|hta|scr|com|pif|lnk|zip|7z|rar|iso|img)(\b|$)'
+
+# ClickFix lure "tells" - the fake-verification text padded into the pasted
+# command so the victim trusts it. The green-check glyphs are built from char
+# codes at runtime so this file stays pure ASCII (PS 5.1 / older consoles).
+$checkGlyphs = -join ([char]0x2705, [char]0x2713, [char]0x2714)   # green-check marks
+$clickfixTell = "[$checkGlyphs]|not\s*a\s*robot|i\s*am\s*(not\s*a\s*robot|human)|" +
+                'verification\s*(id|code)|ray\s*id|cloudflare|captcha|turnstile|' +
+                'press\s*win(dows)?\s*\+?\s*r|hold\s*the\s*windows'
+
+# Chromium crypto-wallet / token extension IDs - the prize an infostealer wants.
+$walletIds = @{
+    'nkbihfbeogaeaoehlefnkodbefgpgknn' = 'MetaMask'
+    'bfnaelmomeimhlpmgjnjophhpkkoljpa' = 'Phantom'
+    'hnfanknocfeofbddgcijnmhnfnkdnaad' = 'Coinbase Wallet'
+    'fhbohimaelbohpjbbldcngcnapndodjp' = 'Binance Wallet'
+    'egjidjbpglichdcondbcbdnbeeppgdph' = 'Trust Wallet'
+    'ibnejdfjmmkpcnlpebklmnkoeoihofec' = 'TronLink'
+}
  
 Emit ('=' * 64) 'head'
 Emit ' PERSONAL-LAPTOP BROWSER & NETWORK-HIJACK TRIAGE' 'head'
@@ -140,6 +158,13 @@ $chromium = @(
 foreach ($b in $chromium) {
     if (-not (Test-Path $b.Root)) { continue }
     Section $b.Name
+    # "Local State" (browser root) holds the DPAPI-wrapped AES key that decrypts
+    # the cookie/password DBs - without it the copied DBs cannot be decrypted.
+    $localState = Join-Path $b.Root 'Local State'
+    if (Test-Path $localState) {
+        Copy-Item $localState (Join-Path $EvidenceDir "$($b.Name)_Local_State.json") -Force
+        Finding info "Local State copied (holds cookie/password decryption key)" 4
+    }
     # each profile dir (Default, Profile 1, ...)
     Get-ChildItem $b.Root -Directory | Where-Object {
         $_.Name -eq 'Default' -or $_.Name -match '^Profile \d+$'
@@ -192,6 +217,9 @@ foreach ($b in $chromium) {
                     if ($e.from_webstore -eq $false -and $name) {
                         Finding alert "SIDELOADED extension: '$name'  (id=$($_.Name))" 6
                     }
+                    if ($walletIds.ContainsKey($_.Name)) {
+                        Finding warn ("crypto-wallet extension present: {0} (id={1}) - high-value target" -f $walletIds[$_.Name], $_.Name) 6
+                    }
                 }
             }
         }
@@ -243,6 +271,26 @@ if (Test-Path $ffRoot) {
     }
 }
  
+# --- infostealer credential targets ----------------------------------------
+# Not proof of compromise, but the assets a stealer exfiltrates - their presence
+# raises the stakes and tells you what to rotate first.
+Section 'Infostealer credential targets'
+$credHit = $false
+foreach ($c in @("$env:USERPROFILE\.ssh\id_rsa", "$env:USERPROFILE\.ssh\id_ed25519",
+                 "$env:USERPROFILE\.aws\credentials", "$env:APPDATA\gcloud\credentials.db",
+                 "$env:USERPROFILE\.azure\accessTokens.json")) {
+    if (Test-Path $c) { Finding warn "credential file present: $c"; $credHit = $true }
+}
+foreach ($wp in @("$env:APPDATA\Exodus", "$env:APPDATA\Electrum", "$env:APPDATA\Ledger Live",
+                  "$env:APPDATA\com.liberty.jaxx", "$env:APPDATA\atomic")) {
+    if (Test-Path $wp) { Finding warn "desktop crypto wallet present: $(Split-Path $wp -Leaf)"; $credHit = $true }
+}
+if (Test-Path "$env:APPDATA\Telegram Desktop\tdata")            { Finding warn "Telegram tdata present (session-token target)"; $credHit = $true }
+if (Test-Path "$env:APPDATA\discord\Local Storage\leveldb")     { Finding warn "Discord token store present (Local Storage/leveldb)"; $credHit = $true }
+if (Test-Path "$env:APPDATA\FileZilla\sitemanager.xml")         { Finding warn "FileZilla saved sites present (sitemanager.xml)"; $credHit = $true }
+if (Test-Path "HKCU:\Software\Martin Prikryl\WinSCP 2\Sessions") { Finding warn "WinSCP saved sessions present (registry)"; $credHit = $true }
+if (-not $credHit) { Finding ok "no common credential/wallet/token stores found" }
+
 # --- hosts / DNS / proxy hijacks --------------------------------------------
 Section 'Network hijacks (hosts / DNS / proxy)'
 $hosts = "$env:WINDIR\System32\drivers\etc\hosts"
@@ -277,18 +325,39 @@ if (Test-Path $runMru) {
         $cmd = ("$($pr.Value)" -replace '\\1$','').Trim()
         if (-not $cmd) { continue }
         $any = $true
-        if ($cmd -imatch $execIOC) { Finding alert "Run dialog (Win+R): $cmd" }
-        else                       { Finding info  "Run dialog (Win+R): $cmd" }
+        if ($cmd -imatch $execIOC -or $cmd -imatch $clickfixTell) { Finding alert "Run dialog (Win+R): $cmd" }
+        else                                                      { Finding info  "Run dialog (Win+R): $cmd" }
     }
     if (-not $any) { Finding info "RunMRU present but empty" }
 } else {
     Finding info "no RunMRU history present"
 }
+# TypedPaths records what was pasted into the File Explorer address bar - the
+# "FileFix" ClickFix variant uses it instead of Win+R.
+$typed = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths"
+if (Test-Path $typed) {
+    $tp = Get-ItemProperty $typed
+    foreach ($pr in $tp.PSObject.Properties) {
+        if ($pr.Name -notmatch '^url\d+$') { continue }
+        $val = "$($pr.Value)".Trim()
+        if (-not $val) { continue }
+        if ($val -imatch $execIOC -or $val -imatch $clickfixTell -or $val -match '^(https?:|\\\\)') {
+            Finding alert "Explorer address-bar (TypedPaths): $val"
+        } else {
+            Finding info  "Explorer address-bar (TypedPaths): $val"
+        }
+    }
+}
+# Clipboard history store (if the user enabled Win+V) - ClickFix stages the
+# command on the clipboard; worth a manual look.
+if (Test-Path "$env:LOCALAPPDATA\Microsoft\Windows\Clipboard") {
+    Finding info "Windows Clipboard history store present - inspect for staged commands"
+}
 # PSReadLine persists pasted PowerShell across sessions.
 $psh = "$env:APPDATA\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"
 if (Test-Path $psh) {
     Copy-Item $psh (Join-Path $EvidenceDir 'PSReadLine_ConsoleHost_history.txt') -Force
-    $hits = @(Get-Content $psh | Where-Object { $_ -imatch $execIOC } | Select-Object -Last 25)
+    $hits = @(Get-Content $psh | Where-Object { $_ -imatch $execIOC -or $_ -imatch $clickfixTell } | Select-Object -Last 25)
     if ($hits.Count) { foreach ($h in $hits) { Finding alert "PowerShell history: $($h.Trim())" } }
     else { Finding info "PowerShell history present, no suspicious commands matched" }
 } else {
@@ -344,6 +413,26 @@ if ($sb) {
     } else { Finding info "script-block logging on; no suspicious blocks in window" }
 } else {
     Finding info "no script-block (4104) events - logging likely disabled"
+}
+
+# --- process-creation logs (event 4688) ------------------------------------
+# Catches mshta/rundll32/curl/powershell spawned by the ClickFix paste, IF
+# command-line process auditing is enabled (Audit Process Creation + the
+# "Include command line" GPO). Often off on personal boxes - the else explains.
+Section 'Process creation with command line (event 4688)'
+$pc = Get-WinEvent -FilterHashtable @{ LogName='Security'; Id=4688; StartTime=$cutoff } -ErrorAction SilentlyContinue
+if ($pc) {
+    $susp = @($pc | Where-Object { $_.Message -imatch $execIOC -or $_.Message -imatch $clickfixTell } | Select-Object -First 15)
+    if ($susp.Count) {
+        foreach ($e in $susp) {
+            $cl = (($e.Message -split "`r?`n") | Where-Object { $_ -match 'Process Command Line:' } | Select-Object -First 1)
+            if ($cl) { $cl = ($cl -replace '.*Process Command Line:\s*', '').Trim() }
+            else     { $cl = (($e.Message -split "`r?`n") | Where-Object { $_ -match '\S' } | Select-Object -First 1).Trim() }
+            Finding alert ("{0}  {1}" -f $e.TimeCreated.ToString('yyyy-MM-dd HH:mm'), $cl)
+        }
+    } else { Finding info "4688 auditing on; no suspicious command lines in window" }
+} else {
+    Finding info "no 4688 events - command-line process auditing likely disabled"
 }
 
 # ===========================================================================
@@ -413,6 +502,13 @@ foreach ($d in $dropDirs) {
     }
 }
 if (-not $dropFound) { Finding ok "no recent executable/archive drops in scanned paths" }
+# BITS jobs - a stealthy background download channel used to stage payloads.
+$bitsSeen = $false
+foreach ($job in @(Get-BitsTransfer -AllUsers -ErrorAction SilentlyContinue)) {
+    $urls = (@($job.FileList | ForEach-Object { $_.RemoteName }) | Where-Object { $_ }) -join ' ; '
+    if ($urls) { Finding alert ("BITS job '{0}' [{1}] <- {2}" -f $job.DisplayName, $job.JobState, $urls); $bitsSeen = $true }
+}
+if (-not $bitsSeen) { Finding ok "no pending BITS download jobs" }
 
 # --- Microsoft Defender tampering ------------------------------------------
 Section 'Microsoft Defender tampering ("turn off your AV" step)'
@@ -551,9 +647,12 @@ Emit @"
     review the Mark-of-the-Web source URLs to learn the delivery site.
  8. Assume browser-stored passwords AND active cookies/tokens are compromised -
     rotation + full sign-out covers the token theft that a password change alone
-    does not.
- 9. The copied DBs/logs in the evidence folder are for offline review; do not
-    work off the live profile. If unsure the box is clean, reinstall the OS.
+    does not. Also rotate anything in the non-browser stores flagged above
+    (SSH/cloud keys, FileZilla/WinSCP sites, Discord/Telegram tokens) and, if a
+    crypto wallet was present, treat its seed as exposed and move funds.
+ 9. The copied DBs/Local State/logs in the evidence folder are for offline
+    review; do not work off the live profile. If unsure the box is clean,
+    reinstall the OS.
 "@
  
 $out.ToString() | Set-Content -Path $ReportPath -Encoding UTF8
